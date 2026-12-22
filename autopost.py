@@ -72,7 +72,8 @@ def retry(fn, tries=4):
 def mim(path, payload, timeout=120):
     for attempt in range(4):
         r = retry(lambda: requests.post(f"{MIM_URL}/wp-json/mim/v1/autopost/{path}", json=payload, headers={"X-MIM-Key": MIM_KEY, "User-Agent": "mim-autopost/1.0"}, timeout=timeout))
-        if r.status_code in (502, 503, 504, 520, 521, 522, 523, 524) and attempt < 3:
+        firewall = r.status_code == 403 and r.text.lstrip()[:15].lower().startswith(('<!doctype', '<html'))   # host firewall page, not a wrong key (that answers JSON)
+        if (r.status_code in (502, 503, 504, 520, 521, 522, 523, 524) or firewall) and attempt < 3:
             log(f"   (website busy: HTTP {r.status_code}; retry {attempt + 1}/3)"); time.sleep(10 * (attempt + 1)); continue
         break
     if r.status_code in (423, 429): return r.status_code, r.json()
