@@ -77,12 +77,15 @@ def retry(fn, tries=4):
             log(f"   (network hiccup: {type(e).__name__}; retry {i + 1}/{tries - 1})")
             time.sleep(4 * (i + 1))
 
+SITE_WAITS = (15, 30, 60, 90, 120, 150)   # seconds between tries when the host firewall / website answers 403 or 5xx: a block of ~8 minutes is outlasted inside one run
+
 def mim(path, payload, timeout=120):
-    for attempt in range(4):
+    for attempt in range(len(SITE_WAITS) + 1):
         r = retry(lambda: requests.post(f"{MIM_URL}/wp-json/mim/v1/autopost/{path}", json=payload, headers={"X-MIM-Key": MIM_KEY, "User-Agent": "mim-autopost/1.0"}, timeout=timeout))
         firewall = r.status_code == 403 and r.text.lstrip()[:15].lower().startswith(('<!doctype', '<html'))   # host firewall page, not a wrong key (that answers JSON)
-        if (r.status_code in (502, 503, 504, 520, 521, 522, 523, 524) or firewall) and attempt < 3:
-            log(f"   (website busy: HTTP {r.status_code}; retry {attempt + 1}/3)"); time.sleep(10 * (attempt + 1)); continue
+        if (r.status_code in (429, 502, 503, 504, 520, 521, 522, 523, 524) or firewall) and attempt < len(SITE_WAITS) and not (r.status_code == 429 and not firewall and r.headers.get("content-type", "").startswith("application/json")):
+            why = f"HTTP {r.status_code}" + (f" firewall page '{re.sub(r'<[^>]+>', ' ', r.text)[:60].strip()}' server={r.headers.get('server', '?')}" if firewall else "")
+            w = SITE_WAITS[attempt]; log(f"   (website busy: {why}; retry {attempt + 1}/{len(SITE_WAITS)} in {w}s)"); time.sleep(w); continue
         break
     if r.status_code in (423, 429): return r.status_code, r.json()
     r.raise_for_status(); return r.status_code, r.json()
