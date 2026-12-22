@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 """
-MIM News autopost: Facebook page -> website.
+MIM News autopost: Facebook page -> website.  (v2, 2026-12-23: self-healing catch-up, nothing is skipped for age or kind)
 
-  check mode (--check)  : cheap. Asks Facebook for recent posts, asks the website which ones are new, prints work=true/false.
-  run mode              : for each new post (oldest first, max MAX_PER_RUN):
+  check mode (--check)  : cheap. Asks Facebook for the list of posts (ids + times only), asks the website which of them it does not have yet,
+                          prints work=true/false.
+  run mode              : for every post the website does not have yet (newest first, at most MAX_PER_RUN, within RUN_BUDGET_MIN minutes):
                           video -> download -> audio -> transcript (faster-whisper) -> cover frame
-                          text/photo -> use caption (+ photo)
+                          text/photo/album -> caption (+ cover photo, + gallery of the other album photos)
                           -> Gemini (free tier) writes a Pinglish news item from ONLY those facts
-                          -> POST to the website's /mim/v1/autopost/publish
+                          -> POST to the website's /mim/v1/autopost/publish (with the true Facebook date)
+
+Catch-up rule (the point of v2): a Facebook post is "done" only when the website HAS it. There is no age limit, no "ignore" for age and no
+skip for kind (campaign, "not news", short, picture only, album, long video). Whatever the website does not have is made, oldest outage or not.
+How far it looks back: normal runs walk the page feed from the newest post down until they reach a full page (100 posts) the website already has
+and that is older than 3 days; so an outage of any length is caught up by itself. A full walk back to CATCHUP_FROM is done once a day (03:xx UTC),
+whenever the website still reports a backlog, and when SWEEP=1, so even a hole in the middle gets filled.
 
 Environment (GitHub Secrets / variables):
   FB_PAGE_ID, FB_PAGE_TOKEN   Facebook page id + page access token (required)
@@ -16,18 +23,19 @@ Environment (GitHub Secrets / variables):
   GEMINI_API_KEY              optional; without it items are saved as DRAFT with the raw caption/transcript
   GEMINI_MODEL                optional; default tries gemini-flash-lite-latest, gemini-flash-latest, gemini-3.5-flash-lite, gemini-3.5-flash
   WHISPER_MODEL               default small      WHISPER_LANG  optional (e.g. ur); empty = auto-detect
-  WINDOW_HOURS                default 96   only posts newer than this are published; older unseen ones are ignored
-  MAX_PER_RUN                 default 3
-  MAX_VIDEO_MIN               default 15   longer videos: no transcript (caption only)
-  MIN_TEXT_CHARS              default 30   text-only posts shorter than this are ignored
+  CATCHUP_FROM                default 2026-10-01T00:00:00+0000   the oldest Facebook post that must be on the website
+  MAX_PER_RUN                 default 40   (the time budget below normally stops a run first)
+  MAX_VIDEO_MIN               default 15   longer videos: no transcript (caption only), still published
+  RUN_BUDGET_MIN              default 30   no NEW post is started after this many minutes
   DRY_RUN=1                   print what would happen, publish nothing, mark nothing
+  SWEEP=1                     walk the whole feed back to CATCHUP_FROM in this run
 Never prints tokens or keys.
 """
 import base64, json, os, re, subprocess, sys, tempfile, time
 from datetime import datetime, timezone, timedelta
 import requests
 
-GRAPH = env_graph = __import__("os").environ.get("GRAPH_BASE") or "https://graph.facebook.com/v21.0"
+GRAPH = os.environ.get("GRAPH_BASE") or "https://graph.facebook.com/v21.0"
 CATS = ["pakistan", "crime-report", "international", "education", "breaking-news", "blog"]
 
 def env(k, d=""):
@@ -38,13 +46,13 @@ FB_PAGE_ID = env("FB_PAGE_ID"); FB_TOKEN = env("FB_PAGE_TOKEN")
 MIM_KEY = env("MIM_KEY"); MIM_URL = env("MIM_URL", "https://mimnews.com").rstrip("/")
 GEMINI_KEY = env("GEMINI_API_KEY"); GEMINI_MODEL = env("GEMINI_MODEL", "")
 WHISPER_MODEL = env("WHISPER_MODEL", "small"); WHISPER_LANG = env("WHISPER_LANG")
-WINDOW_HOURS = float(env("WINDOW_HOURS", "96")); MAX_PER_RUN = int(env("MAX_PER_RUN", "8"))
-MAX_VIDEO_MIN = float(env("MAX_VIDEO_MIN", "15")); MIN_TEXT = int(env("MIN_TEXT_CHARS", "30"))
-VIDEO_RETRY_HOURS = float(env("VIDEO_RETRY_HOURS", "3"))   # a post whose video keeps failing is retried for this long, then written from the caption
-# If NO Gemini model answers at all, the post is left for the next run until it is about to leave the WINDOW_HOURS window, and only then saved as a raw-text draft.
-# (The first version measured the post's age against 6 h; during a backlog every old post then became a raw Urdu draft at the first Gemini hiccup, 2026-11-23.)
-GEMINI_RETRY_HOURS = float(env("GEMINI_RETRY_HOURS", str(max(1.0, WINDOW_HOURS - 2))))
-RUN_BUDGET_MIN = float(env("RUN_BUDGET_MIN", "25"))        # no NEW post is started after this many minutes, so the job ends cleanly before its time limit
+CATCHUP_FROM = env("CATCHUP_FROM", "2026-10-01T00:00:00+0000")
+MAX_PER_RUN = int(env("MAX_PER_RUN", "40"))
+MAX_VIDEO_MIN = float(env("MAX_VIDEO_MIN", "15"))
+RUN_BUDGET_MIN = float(env("RUN_BUDGET_MIN", "30"))        # no NEW post is started after this many minutes, so the job ends cleanly before its time limit
+INCR_STOP_HOURS = float(env("INCR_STOP_HOURS", "72"))      # a normal walk stops at a fully known page that is older than this
+VIDEO_TRIES = int(env("VIDEO_TRIES", "3"))                 # a video that fails this many runs is written from the caption instead (counted on the website, not by age)
+POST_TRIES = int(env("POST_TRIES", "5"))                   # any post that fails this many runs gets a plain item from its caption
 class GeminiDown(Exception):
     """Gemini did not answer at all: the rest of this run would fail the same way, so the run stops and every unfinished post waits for the next run."""
 DRY = env("DRY_RUN") == "1"
@@ -79,22 +87,42 @@ def mim(path, payload, timeout=120):
     if r.status_code in (423, 429): return r.status_code, r.json()
     r.raise_for_status(); return r.status_code, r.json()
 
+def bump(pid):
+    """Count one failed try of this post on the website (survives between runs). Returns the new count; 0 if the website could not be asked."""
+    if DRY: return 0
+    try: return int(mim("attempt", {"id": pid}, timeout=30)[1].get("count", 0))
+    except Exception: return 0
+
 # ----------------------------------------------------------------- facebook
+POST_FIELDS = ("id,message,created_time,permalink_url,full_picture,status_type,"
+               "attachments{media_type,type,target{id},media{image{src}},subattachments{media_type,target{id},media{image{src}}}}")
+
 def fb_get(path, **params):
     params["access_token"] = FB_TOKEN
     r = retry(lambda: requests.get(f"{GRAPH}/{path}", params=params, timeout=60))
     r.raise_for_status(); return r.json()
 
-def fetch_feed():
-    fields = ("id,message,created_time,permalink_url,full_picture,status_type,"
-              "attachments{media_type,type,target{id},media{image{src}},subattachments{media_type,target{id},media{image{src}}}}")
-    out, j = [], fb_get(f"{FB_PAGE_ID}/published_posts", fields=fields, limit=50)
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=WINDOW_HOURS)
-    for _ in range(4):                                   # up to 200 posts
-        data = j.get("data", []); out += data
+def list_pages(since):
+    """Yield pages of {id, created_time} from the newest post downwards, not older than `since`."""
+    j = fb_get(f"{FB_PAGE_ID}/published_posts", fields="id,created_time", limit=100, since=int(since.timestamp()))
+    while True:
+        data = j.get("data", [])
+        yield data
         nxt = (j.get("paging") or {}).get("next")
-        if not data or not nxt or parse_time(data[-1]["created_time"]) < cutoff: break
+        if not data or not nxt: return
         r = retry(lambda: requests.get(nxt, timeout=60)); r.raise_for_status(); j = r.json()
+
+def fetch_details(ids):
+    """Full post data for these ids (25 per call). A post Facebook no longer returns is left out (and counted as a failed try)."""
+    out = {}
+    for i in range(0, len(ids), 25):
+        chunk = ids[i:i + 25]
+        try: out.update(fb_get("", ids=",".join(chunk), fields=POST_FIELDS))
+        except Exception as e:
+            log("   batch detail call failed:", safe_err(e), "-> one by one")
+            for pid in chunk:
+                try: out[pid] = fb_get(pid, fields=POST_FIELDS)
+                except Exception as e2: log(f"   {pid}: {safe_err(e2)}"); bump(pid)
     return out
 
 def post_kind(p):
@@ -107,12 +135,17 @@ def post_kind(p):
             if s.get("media_type") == "video": return "video", (s.get("target") or {}).get("id")
     return ("photo" if p.get("full_picture") else "text"), None
 
+def gallery_urls(p):
+    """Album / carousel: the picture addresses after the first one (the first is the cover)."""
+    urls = []
+    for a in (p.get("attachments") or {}).get("data") or []:
+        for s in ((a.get("subattachments") or {}).get("data") or []):
+            u = (((s.get("media") or {}).get("image")) or {}).get("src")
+            if u and s.get("media_type") != "video": urls.append(u)
+    return urls[1:13] if len(urls) >= 2 else []
+
 def parse_time(s):
     return datetime.strptime(s, "%Y-%m-%dT%H:%M:%S%z").astimezone(timezone.utc)
-
-def age_hours(p):
-    """How old a Facebook post is, in hours (0 if the time is unknown)."""
-    return (datetime.now(timezone.utc) - parse_time(p["created_time"])).total_seconds() / 3600 if p.get("created_time") else 0.0
 
 # -------------------------------------------------------------------- media
 def run(cmd, **kw):
@@ -158,13 +191,13 @@ PROMPT = """You are the desk editor of MIM News, a Pakistani news website. Write
 
 RULES (strict):
 - Language: Pinglish = Roman Urdu in English letters, the way Pakistani newsrooms type it (e.g. "Karachi mein aaj ...", "wazir-e-azam ne kaha ke ..."). Names, places, numbers, dates must stay exactly as in the material.
-- Write EVERYTHING in English (Latin) letters. Never output any Urdu/Arabic-script character, not even a single word such as police or discount in Urdu script. Transliterate every word.
+- Write EVERYTHING in English (Latin) letters. Never output any Urdu/Arabic-script or Hindi/Devanagari-script character, not even a single word such as police or discount in Urdu script. Transliterate every word completely, also parts of words.
 - Use ONLY facts that appear in the material. Do NOT add details, quotes, causes, or numbers that are not there. If something is unclear, leave it out.
 - No clickbait, no opinion, no emojis, no hashtags. Neutral news tone. Attribute claims ("... ke mutabiq", "... ne kaha").
 - "title": 8 to 22 words, plain headline, no quotes around it.
-- "paragraphs": 2 to 6 short paragraphs (1 to 3 sentences each). The first paragraph answers who/what/where/when.
+- "paragraphs": 1 to 6 short paragraphs (1 to 3 sentences each). The first paragraph answers who/what/where/when. If the material is short, write fewer and shorter paragraphs: never pad it.
 - "category": exactly one of: {cats}.
-- If the material is not news (greeting, advert, personal post), return {{"skip": true}}.
+- Always write the item, whatever the material is (news, greeting, announcement, advert, political message, personal post): report what the post says, neutrally, with attribution. Never answer with skip.
 Return ONLY JSON: {{"title": "...", "paragraphs": ["..."], "category": "..."}}
 
 POST CAPTION:
@@ -174,25 +207,28 @@ VIDEO TRANSCRIPT (auto-generated, may contain mistakes; language: {lang}):
 {transcript}
 """
 
-ARABIC = re.compile(r"[؀-ۿݐ-ݿﭐ-﷿ﹰ-﻿]")
+# Arabic/Urdu script and Devanagari (Hindi). Everything that must never reach the website.
+NONLATIN = re.compile("[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff\ufb50-\ufdff\ufe70-\ufeff\u0900-\u097f]")
+ARABIC = NONLATIN   # old name, kept for tools that import it
+
+def _text_of(item): return " ".join([str(item.get("title", ""))] + [str(x) for x in item.get("paragraphs", [])])
 
 def gemini_write(caption, transcript, lang):
     item = _gemini_call(caption, transcript, lang, "")
+    if item and item.get("skip"):
+        item = _gemini_call(caption, transcript, lang, "\n\nYou must NOT skip. Write the item anyway from what the post says.") or item
     if item and not item.get("skip"):
-        text = " ".join([str(item.get("title", ""))] + [str(x) for x in item.get("paragraphs", [])])
-        for attempt in range(2):                      # one or two corrective retries if Urdu script slipped in
-            bad = ARABIC.findall(text)
-            if not bad: break
-            words = sorted(set(re.findall(r"\S*[؀-ۿ]\S*", text)))[:8]
-            log(f"   gemini used Urdu script ({len(bad)} chars): retrying in Roman letters")
-            again = _gemini_call(caption, transcript, lang, "\n\nYour previous answer contained words in Urdu script: " + ", ".join(words) + ". Rewrite the WHOLE item again using Latin letters only.")
+        text = _text_of(item)
+        for attempt in range(2):                      # one or two corrective retries if Urdu/Hindi script slipped in
+            if not NONLATIN.search(text): break
+            words = sorted(set(re.findall(r"\S*" + NONLATIN.pattern + r"\S*", text)))[:8]
+            log(f"   gemini used Urdu/Hindi script ({len(NONLATIN.findall(text))} chars): retrying in Roman letters")
+            again = _gemini_call(caption, transcript, lang, "\n\nYour previous answer contained words in Urdu or Hindi script: " + ", ".join(words) + ". Rewrite the WHOLE item again using Latin letters only.")
             if not again or again.get("skip"): break
-            item = again; text = " ".join([str(item.get("title", ""))] + [str(x) for x in item.get("paragraphs", [])])
-        if ARABIC.search(text):                       # last resort: transliterate only the leftover words (names etc.)
-            fixed = _transliterate_leftovers(item)
-            text = " ".join([str(fixed.get("title", ""))] + [str(x) for x in fixed.get("paragraphs", [])])
-            item = fixed
-            if ARABIC.search(text): item["_urdu_script"] = True
+            item = again; text = _text_of(item)
+        if NONLATIN.search(text):                     # last resort: transliterate only the leftover words (names etc.), then by rule
+            item = _transliterate_leftovers(item)
+            if NONLATIN.search(_text_of(item)): item["_urdu_script"] = True
     return item
 
 def _gemini_json(prompt):
@@ -211,20 +247,77 @@ def _gemini_json(prompt):
             except Exception: break
     return None
 
+# ---- rule-based transliteration: the last safety net, so that a leftover word can never turn a post into a draft again.
+_AR = {"ا": "a", "آ": "aa", "أ": "a", "إ": "i", "ء": "", "ئ": "y", "ؤ": "w", "ب": "b", "پ": "p", "ت": "t", "ٹ": "t", "ث": "s", "ج": "j", "چ": "ch", "ح": "h",
+       "خ": "kh", "د": "d", "ڈ": "d", "ذ": "z", "ر": "r", "ڑ": "r", "ز": "z", "ژ": "zh", "س": "s", "ش": "sh", "ص": "s", "ض": "z", "ط": "t", "ظ": "z", "ع": "a",
+       "غ": "gh", "ف": "f", "ق": "q", "ک": "k", "ك": "k", "گ": "g", "ل": "l", "م": "m", "ن": "n", "ں": "n", "و": "o", "ہ": "h", "ھ": "h", "ۃ": "h", "ة": "h",
+       "ی": "i", "ي": "i", "ے": "e", "ۓ": "e", "ە": "h", "ٰ": "a", "َ": "a", "ِ": "i", "ُ": "u", "ً": "", "ٍ": "", "ٌ": "", "ّ": "", "ْ": "", "ٔ": "",
+       "۔": ".", "،": ",", "؟": "?", "؛": ";", "٪": "%", "٫": ".", "٬": ",", "ـ": "", "؍": "/"}
+_AR.update({chr(0x0660 + i): str(i) for i in range(10)}); _AR.update({chr(0x06f0 + i): str(i) for i in range(10)})
+_DV_C = {"क": "k", "ख": "kh", "ग": "g", "घ": "gh", "ङ": "n", "च": "ch", "छ": "chh", "ज": "j", "झ": "jh", "ञ": "n", "ट": "t", "ठ": "th", "ड": "d", "ढ": "dh", "ण": "n",
+         "त": "t", "थ": "th", "द": "d", "ध": "dh", "न": "n", "प": "p", "फ": "f", "ब": "b", "भ": "bh", "म": "m", "य": "y", "र": "r", "ल": "l", "व": "v", "श": "sh",
+         "ष": "sh", "स": "s", "ह": "h", "ळ": "l", "क़": "q", "ख़": "kh", "ग़": "gh", "ज़": "z", "ड़": "r", "ढ़": "rh", "फ़": "f", "य़": "y"}
+_DV_V = {"अ": "a", "आ": "aa", "इ": "i", "ई": "ee", "उ": "u", "ऊ": "oo", "ऋ": "ri", "ए": "e", "ऐ": "ai", "ओ": "o", "औ": "au", "ऑ": "o", "ऍ": "e"}
+_DV_M = {"ा": "a", "ि": "i", "ी": "ee", "ु": "u", "ू": "oo", "ृ": "ri", "े": "e", "ै": "ai", "ो": "o", "ौ": "au", "ॉ": "o", "ॅ": "e"}
+_DV_X = {"ं": "n", "ँ": "n", "ः": "h", "़": "", "्": "", "।": ".", "॥": ".", "ॐ": "om"}
+_DV_X.update({chr(0x0966 + i): str(i) for i in range(10)})
+# words seen in real leftovers, checked by hand (spelled the way the newsroom writes them)
+_KNOWN = {"عطیہ": "atiya", "مخیر": "mukhayyir", "نشست": "nashist", "بیرون": "bairoon", "عائد": "ayid", "متعارف": "mutaarif", "تقریب": "taqreeb",
+          "لوث": "lawwis", "راج": "raj", "دوران": "douran", "गिरफ्तार": "giraftar", "दौरान": "douran"}
+
+def _rule_translit(tok):
+    """Latin letters stay; Urdu/Arabic and Hindi letters become Latin by a fixed table. Always returns Latin only."""
+    for k in sorted(_KNOWN, key=len, reverse=True):
+        if k in tok: tok = tok.replace(k, _KNOWN[k])
+    out, i = [], 0
+    while i < len(tok):
+        ch = tok[i]
+        if ch in _AR: out.append(_AR[ch])
+        elif ch in _DV_V: out.append(_DV_V[ch])
+        elif ch in _DV_C or tok[i:i + 2] in _DV_C:
+            c = _DV_C.get(tok[i:i + 2]) or _DV_C[ch]; i += 2 if tok[i:i + 2] in _DV_C else 1
+            nxt = tok[i] if i < len(tok) else ""
+            out.append(c)
+            if nxt in _DV_M: out.append(_DV_M[nxt]); i += 1
+            elif nxt == "्": i += 1
+            elif i < len(tok) and tok[i] in _DV_C: out.append("a")          # inner inherent vowel
+            elif i < len(tok) and tok[i] not in _DV_X and NONLATIN.match(tok[i]): out.append("a")
+            continue
+        elif ch in _DV_M: out.append(_DV_M[ch])
+        elif ch in _DV_X: out.append(_DV_X[ch])
+        elif NONLATIN.match(ch): pass                                       # an unknown letter of these scripts is dropped, never kept
+        else: out.append(ch)
+        i += 1
+    return "".join(out)
+
 def _transliterate_leftovers(item):
+    """Replace every word that still has an Urdu/Arabic/Hindi letter. Whole tokens go to Gemini (up to 3 tries, only the still-unfixed ones);
+    what Gemini does not fix is transliterated by rule. After this no such letter is left, so the post is never a draft because of it."""
     texts = [str(item.get("title", ""))] + [str(x) for x in item.get("paragraphs", [])]
-    words = sorted({w for t in texts for w in t.split() if ARABIC.search(w)})
+    tokre = re.compile(r"\S*" + NONLATIN.pattern + r"\S*")
+    words = sorted({m for t in texts for m in tokre.findall(t)})
     if not words: return item
-    log(f"   transliterating {len(words)} leftover Urdu-script word(s)")
-    prompt = ("Transliterate each of these Urdu/Arabic-script words or phrases into Roman Urdu (Latin letters only, Pakistani newsroom spelling, "
-              "capitalise names). Keep any punctuation attached to a word. Return ONLY a JSON object that maps each input string exactly to its Latin-letter version.\n"
-              + json.dumps(words, ensure_ascii=False))
-    mp = _gemini_json(prompt)
-    if not isinstance(mp, dict): return item
+    log(f"   transliterating {len(words)} leftover word(s) with Urdu/Hindi letters")
+    fixed = {}
+    for attempt in range(3):
+        todo = [w for w in words if w not in fixed]
+        if not todo or not GEMINI_KEY: break
+        prompt = ("Transliterate each of these words or phrases into Roman Urdu (Latin letters only, Pakistani newsroom spelling, capitalise names). "
+                  "Some are mixed: Latin letters followed or preceded by Urdu/Hindi letters; return the whole word in Latin letters. "
+                  "Keep any punctuation attached to a word. Return ONLY a JSON object that maps each input string exactly to its Latin-letter version.\n"
+                  + json.dumps(todo, ensure_ascii=False))
+        mp = _gemini_json(prompt)
+        if not isinstance(mp, dict): continue
+        for w in todo:
+            v = mp.get(w)
+            if isinstance(v, str) and v.strip() and not NONLATIN.search(v): fixed[w] = v.strip()
+    n_rule = 0
+    for w in words:
+        if w not in fixed: fixed[w] = _rule_translit(w); n_rule += 1
+    if n_rule: log(f"   {n_rule} word(s) transliterated by rule")
     def fix(t):
-        for w in sorted(mp, key=len, reverse=True):
-            if isinstance(mp[w], str) and mp[w] and not ARABIC.search(mp[w]): t = t.replace(w, mp[w])
-        return t
+        for w in sorted(fixed, key=len, reverse=True): t = t.replace(w, fixed[w])
+        return NONLATIN.sub("", t)                   # nothing of these scripts may stay, whatever happened above
     out = dict(item); out["title"] = fix(texts[0]); out["paragraphs"] = [fix(t) for t in texts[1:]]
     return out
 
@@ -264,52 +357,58 @@ def fallback_item(caption, transcript):
         for i in range(0, len(sents), 3): paras.append(" ".join(sents[i:i + 3]))
     return {"title": title, "paragraphs": paras[:10] or [title], "category": "blog"}
 
-def quality_ok(item):
+def minimal_item(p, kind):
+    """A post with no words at all (picture or video only): a plain, true item with the date, so that it is on the website too."""
+    when = parse_time(p["created_time"]).strftime("%d %b %Y") if p.get("created_time") else ""
+    what = {"video": "video", "photo": "tasveer", "text": "post"}.get(kind, "post")
+    return {"title": f"MIM News ki {what} ({when})", "category": "blog",
+            "paragraphs": [f"Yeh {what} MIM News ke Facebook page par {when} ko share ki gayi thi. Is mein koi alag tehreer maujood nahi thi."]}
+
+def quality_ok(item, src_len=10 ** 6):
     if not item or item.get("skip"): return False
     t = (item.get("title") or "").strip(); ps = [p for p in (item.get("paragraphs") or []) if isinstance(p, str) and p.strip()]
     if item.get("_urdu_script"): return False
-    if not (15 <= len(t) <= 170): return False
-    if not ps or sum(len(p) for p in ps) < 120: return False
+    need = 120 if src_len >= 200 else max(15, int(src_len * 0.5))      # a one-line caption must not be padded to 120 characters
+    if not (8 <= len(t) <= 170): return False
+    if not ps or sum(len(p) for p in ps) < need: return False
     if item.get("category") not in CATS: item["category"] = "blog"
     return True
 
 # --------------------------------------------------------------------- main
-def new_posts():
-    feed = fetch_feed()
-    ids = [p["id"] for p in feed]
-    if not ids: return [], True
+def new_posts(want_details=True):
+    """Returns (todo, total, enabled). todo = full data of the next MAX_PER_RUN posts the website does not have (newest first);
+    total = how many the website lacks in what was looked at."""
     if env("REDO_DRAFTS") == "1" and not DRY:
         _, dj = mim("redo-drafts", {}); log(f"redo: trashed {len(dj.get('trashed', []))} unfinished autopost draft(s); they will be rebuilt below")
     if env("BACKFILL") == "1" and not DRY:
         _, uj = mim("unignore", {"all": True}); log(f"backfill: forgot {uj.get('cleared')} ignored ids, looking at them again")
-    code, j = mim("seen", {"ids": ids})
-    if not j.get("enabled", True): log("website says autopost is switched off"); return [], False
-    seen = set(j.get("seen", []))
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=WINDOW_HOURS)
-    fresh, old = [], []
-    # NEWEST FIRST: today's news must never wait behind an old backlog (the site shows every post under its own Facebook time anyway,
-    # so the order of making them does not change the order readers see). Changed on 2026-11-23 after 6 fresh posts sat behind 59 old ones.
-    for p in sorted(feed, key=lambda x: x["created_time"], reverse=True):
-        if p["id"] in seen: continue
-        (fresh if parse_time(p["created_time"]) >= cutoff else old).append(p)
-    if old and not DRY:
-        mim("ignore", {"ids": [p["id"] for p in old]}); log(f"ignored {len(old)} older post(s) (older than {WINDOW_HOURS:g}h)")
-    elif old: log(f"[dry] would ignore {len(old)} older post(s)")
-    return fresh, True
+    since = parse_time(CATCHUP_FROM); now = datetime.now(timezone.utc)
+    unseen, first, enabled, full, pages, looked = [], True, True, env("SWEEP") == "1", 0, 0
+    for page in list_pages(since):
+        page = [p for p in page if p.get("created_time") and parse_time(p["created_time"]) >= since]
+        if not page: break
+        pages += 1; looked += len(page)
+        code, j = mim("seen", {"ids": [p["id"] for p in page]})
+        if first:
+            first = False; enabled = j.get("enabled", True)
+            if not enabled: log("website says autopost is switched off"); return [], 0, False
+            if int(j.get("backlog") or 0) > 0 or (now.hour == 3 and now.minute < 30): full = True
+        seen = set(j.get("seen", []))
+        miss = [p for p in page if p["id"] not in seen]
+        unseen += miss
+        oldest = parse_time(page[-1]["created_time"])
+        if not full and not miss and (now - oldest).total_seconds() > INCR_STOP_HOURS * 3600: break
+    if first: return [], 0, True                                  # Facebook returned no post at all
+    unseen.sort(key=lambda p: p["created_time"], reverse=True)    # NEWEST FIRST: today's news never waits behind an old backlog (the site shows each post under its own Facebook time)
+    log(f"looked at {looked} post(s) on {pages} page(s){' (full walk)' if full else ''}: the website lacks {len(unseen)}")
+    if not want_details: return unseen, len(unseen), True
+    ids = [p["id"] for p in unseen[:MAX_PER_RUN]]
+    det = fetch_details(ids)
+    return [det[i] for i in ids if i in det], len(unseen), True
 
 def process(p):
     pid = p["id"]; kind, vid = post_kind(p); caption = (p.get("message") or "").strip()
-    log(f"- {pid} [{kind}] {caption[:70]!r}")
-    # Election-campaign posts are not news; skip them before spending download/transcribe minutes on them.
-    low = caption.lower()
-    if any(k in low for k in ("vote & support", "vote and support", "vote &amp; support", "candidate for")) or any(k in caption for k in ("ووٹ اینڈ سپورٹ", "امیدوار برائے")):
-        log("   campaign post, ignored")
-        if not DRY: mim("ignore", {"ids": [pid]})
-        return
-    if kind == "text" and len(caption) < MIN_TEXT:
-        log("   too short, ignored");
-        if not DRY: mim("ignore", {"ids": [pid]})
-        return
+    log(f"- {pid} [{kind}] {p.get('created_time', '')[:16]} {caption[:60]!r}")
     transcript, lang, image_b64 = "", "", ""
     image_url = p.get("full_picture") or ""
     status = "publish"
@@ -318,8 +417,8 @@ def process(p):
             info = fb_get(vid, fields="source,length,picture,permalink_url")
             src = info.get("source"); length = float(info.get("length") or 0)
             image_url = image_url or info.get("picture") or ""
-            if not src: log("   no video source link (page token permission?) -> caption only"); status = "draft"
-            elif length and length / 60 > MAX_VIDEO_MIN: log(f"   video {length/60:.0f} min > {MAX_VIDEO_MIN:g}: no transcript"); status = "draft"
+            if not src: log("   no video source link -> caption only")
+            elif length and length / 60 > MAX_VIDEO_MIN: log(f"   video {length/60:.0f} min > {MAX_VIDEO_MIN:g}: no transcript")
             elif DRY: log(f"   [dry] would download + transcribe {length:.0f}s video")
             else:
                 with tempfile.TemporaryDirectory() as td:
@@ -329,53 +428,57 @@ def process(p):
                         transcript, lang, prob = transcribe(path)
                         log(f"   transcript: {len(transcript)} chars, language={lang} ({prob:.2f})")
                     except subprocess.CalledProcessError:
-                        # ffmpeg could not take any audio out of this file (e.g. a silent video with no audio track).
-                        # That never fixes itself, so do not retry for ever: write the item from the caption + cover only.
+                        # ffmpeg could not take any audio out of this file (e.g. a silent video with no audio track): never fixes itself.
                         log("   video has no usable audio -> no transcript, using the caption only")
                     if not image_url and d: image_b64 = frame_b64(path, d * 0.15)
         except Exception as e:
-            # A failed video step is retried on the next run (no half-made post). But a post that keeps failing must not be retried
-            # for ever (every retry costs GitHub minutes): once the post is older than VIDEO_RETRY_HOURS we give up on the video
-            # and write the item from the caption (+ cover) alone.
-            age_h = age_hours(p)
-            if age_h < VIDEO_RETRY_HOURS:
-                log("   video step failed:", safe_err(e), "-> skipped, will retry next run"); return
-            log(f"   video step still failing after {age_h:.0f} h:", safe_err(e), "-> giving up on the video, using the caption only")
+            # A failed video step is retried on the next runs, counted ON THE WEBSITE (not by the post's age: an old backlog post must get its tries too).
+            n = bump(pid)
+            if n < VIDEO_TRIES:
+                log(f"   video step failed (try {n}/{VIDEO_TRIES}):", safe_err(e), "-> will retry next run"); return False
+            log(f"   video step failed {n} times:", safe_err(e), "-> giving up on the video, using the caption only")
             transcript, lang = "", ""
     if DRY: log("   [dry] would write + publish"); return
+    material = (caption + " " + transcript).strip()
     item = None
-    try: item = gemini_write(caption, transcript, lang)
-    except Exception as e: log("   gemini failed:", safe_err(e))
-    if item is None and GEMINI_KEY:
-        # No model answered at all (rate limit, outage, network). That is not the post's fault: do not turn it into a raw-text draft and
-        # mark it as done. Leave it for the next run, and only after GEMINI_RETRY_HOURS fall back to a draft of the raw text.
-        h = age_hours(p)
-        if h < GEMINI_RETRY_HOURS: log(f"   no AI answer (post is {h:.1f} h old) -> not saved, will retry in the next run"); raise GeminiDown()
-        log(f"   still no AI answer after {h:.0f} h -> raw text as DRAFT")
-    if item and item.get("skip"):
-        log("   editor said: not news -> ignored"); mim("ignore", {"ids": [pid]}); return
-    if not quality_ok(item):
-        if item and not item.get("skip") and item.get("_urdu_script") and quality_ok(dict(item, _urdu_script=False)):
-            # Good Roman text with a few Urdu-script words left (names): keep the AI text as a DRAFT, quick to fix by hand, instead of raw Urdu.
+    if material:
+        try: item = gemini_write(caption, transcript, lang)
+        except Exception as e: log("   gemini failed:", safe_err(e))
+        if item is None and GEMINI_KEY:
+            # No model answered at all (rate limit, outage, network): not the post's fault. It is NOT saved; it waits for the next run, however old it is.
+            log("   no AI answer -> not saved, will retry in the next run"); raise GeminiDown()
+        if item and item.get("skip"): item = None; log("   editor still said skip -> using the caption text")
+    if not material:
+        item = minimal_item(p, kind); log("   no words in this post -> plain item with cover")
+    elif not quality_ok(item, len(material)):
+        if item and not item.get("skip") and item.get("_urdu_script") and quality_ok(dict(item, _urdu_script=False), len(material)):
             if item.get("category") not in CATS: item["category"] = "blog"
-            status = "draft"; log("   AI text still has a few Urdu-script words -> DRAFT (AI text kept)")
+            status = "draft"; log("   AI text still has Urdu/Hindi letters -> DRAFT (AI text kept)")      # cannot happen any more after the rule step; kept as a guard
         else:
-            item = fallback_item(caption, transcript); status = "draft"; log("   using raw text (no/failed AI) -> DRAFT")
-    if kind == "video" and not transcript and not caption: log("   nothing to write from -> ignored"); mim("ignore", {"ids": [pid]}); return
+            raw = fallback_item(caption, transcript)
+            if NONLATIN.search(_text_of(raw)): raw = _transliterate_leftovers(raw)
+            item = raw
+            status = "draft" if not GEMINI_KEY else "publish"
+            log(f"   AI text not usable -> the caption text itself, {status}")
     if env("FORCE_STATUS") == "draft": status = "draft"   # testing only
     payload = {"fb_id": pid, "fb_url": p.get("permalink_url") or "", "date": p.get("created_time") or "", "title": item["title"], "paragraphs": item["paragraphs"],
                "category": item.get("category", "blog"), "status": status, "is_video": kind == "video"}
     if image_b64: payload["image_b64"] = image_b64
     elif image_url: payload["image_url"] = image_url
+    gal = gallery_urls(p)
+    if gal: payload["gallery"] = gal
     code, j = mim("publish", payload)
-    log(f"   -> {j.get('status') or j}  {j.get('link', '')}  cover={j.get('has_cover')}")
+    log(f"   -> {j.get('status') or j}  {j.get('link', '')}  cover={j.get('has_cover')}{'  gallery=' + str(len(gal)) if gal else ''}")
     if code in (423, 429): raise SystemExit(0)
 
-def report_status(result, detail=""):
-    """Tell the website how this run ended ("ok" or a problem name). Best effort: it must never break the run. The website turns /health red
-    when one problem lasts more than 90 minutes, which also catches the silent case where runs succeed but nothing gets published."""
+def report_status(result, detail="", backlog=None):
+    """Tell the website how this run ended ("ok" or a problem name) and how many posts it still lacks. Best effort: it must never break the run.
+    The website turns /health red when one problem lasts more than 90 minutes, which also catches the silent case where runs succeed but nothing gets published."""
     if DRY: return
-    try: mim("status", {"result": result, "detail": str(detail)[:160]}, timeout=30)
+    try:
+        body = {"result": result, "detail": str(detail)[:160]}
+        if backlog is not None: body["backlog"] = int(backlog)
+        mim("status", body, timeout=30)
     except Exception: pass
 
 TOKEN_WORDS = re.compile(r"access token|oauthexception|session has been invalidated|\(#190\)|error validating|token.*expired|expired.*token", re.I)
@@ -390,35 +493,53 @@ def main():
                 with open(out, "a") as f: f.write("work=false\n")
             return
         log("missing settings:", ", ".join(miss)); sys.exit(2)
-    try: fresh, enabled = new_posts()
+    check = "--check" in sys.argv
+    try: todo, total, enabled = new_posts(want_details=not check)
     except Exception as e:
         msg = safe_err(e); log("check failed:", msg)
         if TOKEN_WORDS.search(msg):
             log("::error::FACEBOOK TOKEN PROBLEM: the page token no longer works (password change, access removed, or Facebook security reset). "
-                "FIX: double-click autopost\\setup-facebook.bat or refresh-facebook-token.bat (see RECOVERY.md). Nothing is lost: posts of the last 48 h are caught up after the fix.")
+                "FIX: double-click autopost\\setup-facebook.bat or refresh-facebook-token.bat (see RECOVERY.md). Nothing is lost: when the token works again, every post the website lacks is caught up by itself, however long it was down.")
             report_status("facebook_token", msg)
         else: report_status("check_failed", msg)
         sys.exit(1)
-    work = bool(fresh) and enabled
-    if "--check" in sys.argv:
-        if not fresh and enabled: report_status("ok")      # nothing is waiting, so nothing can be stuck
-        log(f"new posts: {len(fresh)}")
-        for p in fresh: log(f"   queue: [{post_kind(p)[0]}] {(p.get('message') or '').strip()[:70]!r} ({p['created_time'][:16]})")
+    work = total > 0 and enabled
+    if check:
+        if not total and enabled: report_status("ok", backlog=0)      # nothing is waiting, so nothing can be stuck
+        log(f"new posts: {total}")
+        for p in todo[:10]: log(f"   queue: {p['created_time'][:16]} {p['id'].split('_')[-1]}")
         out = os.environ.get("GITHUB_OUTPUT")
         if out:
             with open(out, "a") as f: f.write(f"work={'true' if work else 'false'}\n")
         return
-    if not fresh: log("nothing new")
+    if not total: log("nothing new")
     t0 = time.time(); gemini_down = False; failed = 0; last_err = ""; done = 0
-    for p in fresh[:MAX_PER_RUN]:
+    if todo and GEMINI_KEY and not DRY and _gemini_json('Reply with exactly this JSON: {"ok": true}') is None:
+        gemini_down = True; log("Gemini is not answering right now: no post is started (no video is downloaded for nothing). Everything waits for the next run, nothing is lost.")
+        todo = []
+    for p in todo:
         if (time.time() - t0) / 60 > RUN_BUDGET_MIN:
             log(f"time budget of {RUN_BUDGET_MIN:g} min used: not starting more posts in this run, the rest waits for the next run"); break
-        try: process(p); done += 1
+        try:
+            if process(p) is not False: done += 1
         except SystemExit: raise
         except GeminiDown: gemini_down = True; log("Gemini is not answering right now: stopping this run. Every unfinished post waits for the next run (nothing is lost)."); break
-        except Exception as e: failed += 1; last_err = safe_err(e); log("   FAILED:", last_err)
-    if len(fresh) > MAX_PER_RUN: log(f"{len(fresh) - MAX_PER_RUN} more waiting for the next run")
-    report_status("gemini_down" if gemini_down else ("post_errors" if failed else "ok"), "no Gemini model answered" if gemini_down else (f"{failed} post(s) failed: {last_err}" if failed else ""))
+        except Exception as e:
+            failed += 1; last_err = safe_err(e); log("   FAILED:", last_err)
+            n = bump(p["id"])
+            if n >= POST_TRIES:
+                try:   # this post failed on many runs: give it a plain item from its caption so it is on the website too
+                    kind = post_kind(p)[0]; cap = (p.get("message") or "").strip()
+                    it = fallback_item(cap, "") if cap else minimal_item(p, kind)
+                    if NONLATIN.search(_text_of(it)): it = _transliterate_leftovers(it)
+                    mim("publish", {"fb_id": p["id"], "fb_url": p.get("permalink_url") or "", "date": p.get("created_time") or "", "title": it["title"], "paragraphs": it["paragraphs"],
+                                    "category": "blog", "status": "publish" if GEMINI_KEY else "draft", "is_video": kind == "video", "image_url": p.get("full_picture") or ""})
+                    log(f"   failed {n} times -> plain item from the caption published")
+                except Exception as e2: log("   plain item also failed:", safe_err(e2))
+    left = max(0, total - done)
+    if left: log(f"{left} more waiting for the next run")
+    report_status("gemini_down" if gemini_down else ("post_errors" if failed else "ok"),
+                  "no Gemini model answered" if gemini_down else (f"{failed} post(s) failed: {last_err}" if failed else ""), backlog=left)
 
 if __name__ == "__main__":
     main()

@@ -20,8 +20,12 @@ on:
         description: "Posts to handle in this run (empty = 8)"
         type: string
         default: ""
-      window_hours:
-        description: "Only posts newer than this many hours are published (empty = 96)."
+      sweep:
+        description: "Walk the whole Facebook feed back to the start date in this run (normal runs stop early; this fills any hole)"
+        type: boolean
+        default: false
+      catchup_from:
+        description: "Oldest Facebook post that must be on the website (empty = 2026-10-01)"
         type: string
         default: ""
 concurrency:
@@ -33,7 +37,7 @@ permissions:
 jobs:
   post:
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 60
     env:
       FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
       FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
@@ -45,7 +49,8 @@ jobs:
       DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
       BACKFILL: ${{ inputs.backfill && '1' || '' }}
       MAX_PER_RUN: ${{ inputs.max_posts }}
-      WINDOW_HOURS: ${{ inputs.window_hours }}
+      SWEEP: ${{ inputs.sweep && '1' || '' }}
+      CATCHUP_FROM: ${{ inputs.catchup_from }}
       REDO_DRAFTS: ${{ inputs.redo_drafts && '1' || '' }}
     steps:
       - uses: actions/checkout@v4
