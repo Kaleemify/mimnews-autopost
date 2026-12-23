@@ -79,10 +79,16 @@ def retry(fn, tries=4):
 
 SITE_WAITS = (15, 30, 60, 90, 120, 150)   # seconds between tries when the host firewall / website answers 403 or 5xx: a block of ~8 minutes is outlasted inside one run
 
+MAX_HOPS = 3   # how many times in a row a run the firewall refuses is handed to a fresh GitHub machine before it counts as failed
+
+def firewall_page(r):
+    """The host's own block page (HTML), not a wrong key: that answers in JSON."""
+    return r is not None and r.status_code == 403 and r.text.lstrip()[:15].lower().startswith(('<!doctype', '<html'))
+
 def mim(path, payload, timeout=120):
     for attempt in range(len(SITE_WAITS) + 1):
         r = retry(lambda: requests.post(f"{MIM_URL}/wp-json/mim/v1/autopost/{path}", json=payload, headers={"X-MIM-Key": MIM_KEY, "User-Agent": "mim-autopost/1.0"}, timeout=timeout))
-        firewall = r.status_code == 403 and r.text.lstrip()[:15].lower().startswith(('<!doctype', '<html'))   # host firewall page, not a wrong key (that answers JSON)
+        firewall = firewall_page(r)
         if (r.status_code in (429, 502, 503, 504, 520, 521, 522, 523, 524) or firewall) and attempt < len(SITE_WAITS) and not (r.status_code == 429 and not firewall and r.headers.get("content-type", "").startswith("application/json")):
             why = f"HTTP {r.status_code}" + (f" firewall page '{re.sub(r'<[^>]+>', ' ', r.text)[:60].strip()}' server={r.headers.get('server', '?')}" if firewall else "")
             w = SITE_WAITS[attempt]; log(f"   (website busy: {why}; retry {attempt + 1}/{len(SITE_WAITS)} in {w}s)"); time.sleep(w); continue
@@ -500,6 +506,12 @@ def main():
     try: todo, total, enabled = new_posts(want_details=not check)
     except Exception as e:
         msg = safe_err(e); log("check failed:", msg)
+        out = os.environ.get("GITHUB_OUTPUT")
+        if check and out and firewall_page(getattr(e, "response", None)) and int(env("HOP", "0") or 0) < MAX_HOPS:
+            # the firewall refuses one machine's address, not the next one's: end quietly and let the workflow start a fresh machine
+            log("::warning::the website firewall refuses this GitHub machine; handing over to a fresh one (nothing is lost)")
+            with open(out, "a") as f: f.write("work=false\nblocked=true\n")
+            return
         if TOKEN_WORDS.search(msg):
             log("::error::FACEBOOK TOKEN PROBLEM: the page token no longer works (password change, access removed, or Facebook security reset). "
                 "FIX: double-click autopost\\setup-facebook.bat or refresh-facebook-token.bat (see RECOVERY.md). Nothing is lost: when the token works again, every post the website lacks is caught up by itself, however long it was down.")

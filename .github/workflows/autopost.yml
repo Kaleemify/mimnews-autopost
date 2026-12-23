@@ -28,6 +28,10 @@ on:
         description: "Oldest Facebook post that must be on the website (empty = 2026-10-01)"
         type: string
         default: ""
+      hop:
+        description: "Leave empty. Set by the run itself when the website firewall refused its machine"
+        type: string
+        default: ""
 concurrency:
   group: autopost
   cancel-in-progress: false
@@ -52,6 +56,7 @@ jobs:
       SWEEP: ${{ inputs.sweep && '1' || '' }}
       CATCHUP_FROM: ${{ inputs.catchup_from }}
       REDO_DRAFTS: ${{ inputs.redo_drafts && '1' || '' }}
+      HOP: ${{ inputs.hop }}
     steps:
       - uses: actions/checkout@v4
       - name: Keep the timers switched on
@@ -67,6 +72,15 @@ jobs:
         run: |
           python3 -m pip install --quiet requests==2.34.2
           python3 autopost.py --check
+      - name: Firewall refused this machine, start again on a fresh one
+        if: steps.check.outputs.blocked == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # same options as this run, plus the hop number (autopost.py stops handing over after 3 and fails the run)
+          gh workflow run autopost.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
+            -f hop=$(( ${HOP:-0} + 1 )) -f dry_run=$([ -n "$DRY_RUN" ] && echo true || echo false) -f backfill=$([ -n "$BACKFILL" ] && echo true || echo false) -f sweep=$([ -n "$SWEEP" ] && echo true || echo false) \
+            -f redo_drafts=$([ -n "$REDO_DRAFTS" ] && echo true || echo false) -f max_posts="$MAX_PER_RUN" -f catchup_from="$CATCHUP_FROM"
       - name: Cache Whisper model
         if: steps.check.outputs.work == 'true'
         uses: actions/cache@v4
