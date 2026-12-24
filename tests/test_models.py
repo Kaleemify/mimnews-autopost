@@ -1,7 +1,7 @@
 """Offline: a small fake of Google's service. python tests/test_models.py"""
 import http.server, json, os, sys, threading, time
 from datetime import datetime, timedelta, timezone
-seen, used_up, minute = [], set(), {}
+seen, used_up, minute, odd = [], set(), {}, []
 
 
 fb = {"calls": 0, "bad": 0, "error": {}}
@@ -21,6 +21,8 @@ class Fake(http.server.BaseHTTPRequestHandler):
         else:
             item = json.dumps({"title": "Karachi mein barish ka imkan", "paragraphs": ["x" * 130], "category": "blog"})
             text = [{"text": "let me think {", "thought": True}, {"text": "Here it is:\n```json\n" + item + "\n```"}] if m.startswith("gemma") else [{"text": item}]
+            if m == "gemma-4-31b-it": text = [{"text": "[" + item + "]"}]
+            if m == "gemma-4-26b-a4b-it" and odd: text = [{"text": "[1, 2]"}]
             code, o = 200, {"candidates": [{"content": {"parts": text}}]}
         b = json.dumps(o).encode(); self.send_response(code); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
 
@@ -40,6 +42,7 @@ used_up |= {"gemini-flash-lite-latest", "gemini-3.5-flash-lite"}
 reset(); assert write()["title"]; assert seen == ["gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"], seen      # one try each, then the kept model
 seen.clear(); write(); assert seen == ["gemini-3.1-flash-lite"], seen                                     # the used-up ones are not asked again in this run
 reset(old=True); assert write()["title"]; assert "gemini-3.1-flash-lite" not in seen and seen[-1].startswith("gemma"), seen                # an old post never touches it
+odd.append(1); reset(old=True); assert write()["title"] and seen[-1] == "gemma-4-31b-it", seen; odd.clear()                                  # a useless answer: the next model; an item inside a list: taken out
 reset(); minute["gemini-flash-lite-latest"] = 1; used_up.clear(); write(); assert seen == ["gemini-flash-lite-latest"] * 2, seen           # a limit of the minute: wait and ask again
 now = datetime.now(timezone.utc); t = lambda h: {"id": f"1_{h}", "created_time": (now - timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%S+0000")}
 assert [ap.is_old(t(h)) for h in (1, 47, 49, 900)] == [False, False, True, True]

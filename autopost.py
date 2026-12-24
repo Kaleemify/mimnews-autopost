@@ -286,8 +286,11 @@ def answer_json(r):
     """The JSON object out of a model's answer; thinking parts and text around it are left out (Gemma sends both)."""
     parts = r.json()["candidates"][0]["content"]["parts"]
     t = "".join(x.get("text", "") for x in parts if not x.get("thought"))
-    try: return json.loads(t)
-    except ValueError: return json.loads(t[t.index("{"):t.rindex("}") + 1])
+    try: o = json.loads(t)
+    except ValueError: o = json.loads(t[t.index("{"):t.rindex("}") + 1])
+    if isinstance(o, list): o = next((x for x in o if isinstance(x, dict)), None)      # Gemma sometimes puts the item into a list
+    if not isinstance(o, dict): raise ValueError("no JSON object in the answer")          # the next model is asked
+    return o
 
 def gemini_why(model, r):
     """Logs once per model why Gemini refused (which limit is used up, or overloaded). Never logs the key."""
