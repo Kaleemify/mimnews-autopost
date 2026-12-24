@@ -242,6 +242,36 @@ def gemini_write(caption, transcript, lang):
 
 _WHY_SEEN = set()
 
+# Every model has its own free allowance per day (seen 2026-12-24: the "lite" ones 500 answers, the "flash" ones 20, Gemma much more).
+# While 1,000 old posts were being caught up they used up everything by the evening, and fresh news had to wait until the next day.
+# So: a model whose day is used up is left alone for the rest of the run, and one good model is kept for fresh posts only.
+MODELS_FAST = ["gemini-flash-lite-latest", "gemini-3.5-flash-lite"]
+MODELS_FRESH_ONLY = ["gemini-3.1-flash-lite"]
+MODELS_RESERVE = ["gemma-4-26b-a4b-it", "gemma-4-31b-it", "gemini-flash-latest", "gemini-3-flash-preview", "gemini-3.5-flash"]   # slower or few per day
+FRESH_HOURS = float(env("FRESH_HOURS", "48") or 48)
+_USED_UP = set()
+_OLD_POST = False      # True while a post older than FRESH_HOURS is being written
+
+def gemini_models():
+    names = [GEMINI_MODEL] + MODELS_FAST + ([] if _OLD_POST else MODELS_FRESH_ONLY) + MODELS_RESERVE
+    return [m for m in dict.fromkeys(names) if m and m not in _USED_UP]
+
+def is_old(p, now=None):
+    try: return ((now or datetime.now(timezone.utc)) - parse_time(p["created_time"])).total_seconds() > FRESH_HOURS * 3600
+    except Exception: return False
+
+def day_used_up(model, r):
+    """429 because the free allowance of the DAY is gone (not of the minute): waiting some seconds cannot help."""
+    if r.status_code != 429 or "PerDay" not in r.text: return False
+    _USED_UP.add(model); return True
+
+def answer_json(r):
+    """The JSON object out of a model's answer; thinking parts and text around it are left out (Gemma sends both)."""
+    parts = r.json()["candidates"][0]["content"]["parts"]
+    t = "".join(x.get("text", "") for x in parts if not x.get("thought"))
+    try: return json.loads(t)
+    except ValueError: return json.loads(t[t.index("{"):t.rindex("}") + 1])
+
 def gemini_why(model, r):
     """Logs once per model why Gemini refused (which limit is used up, or overloaded). Never logs the key."""
     try:
@@ -259,15 +289,18 @@ def _gemini_json(prompt):
     """One small JSON call, same model fallback list as the news writer."""
     if not GEMINI_KEY: return None
     base = env('GEMINI_BASE', 'https://generativelanguage.googleapis.com/v1beta')
-    models = [m for m in dict.fromkeys([GEMINI_MODEL, "gemini-flash-lite-latest", "gemini-flash-latest", "gemini-3.5-flash-lite", "gemini-3.5-flash"]) if m]
+    models = gemini_models()
     body = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}}
     for model in models:
         for attempt in range(3):
-            try: r = requests.post(f"{base}/models/{model}:generateContent", headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=60)
+            try: r = requests.post(f"{base}/models/{model}:generateContent", headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=120 if model.startswith("gemma") else 60)
             except (requests.ConnectionError, requests.Timeout): time.sleep(5); continue
             if r.status_code in (404, 400, 403): break
-            if r.status_code in (429, 500, 503): gemini_why(model, r); time.sleep(8 * (attempt + 1)); continue
-            try: return json.loads(r.json()["candidates"][0]["content"]["parts"][0]["text"])
+            if r.status_code in (429, 500, 503):
+                gemini_why(model, r)
+                if day_used_up(model, r): break
+                time.sleep(8 * (attempt + 1)); continue
+            try: return answer_json(r)
             except Exception: break
     return None
 
@@ -353,20 +386,22 @@ def _gemini_call(caption, transcript, lang, extra):
     # Model names are retired from time to time (gemini-2.5-* is closed to new keys). Try the configured one first, then the "latest" aliases.
     # Always the fast "lite" model first. (Tried 2026-11-20: sending corrective retries to the stronger flash models first made them time out
     # again and again, 60 s each, so retries became slow and less reliable. They stay in the list only as fallbacks.)
-    models = [m for m in dict.fromkeys([GEMINI_MODEL, "gemini-flash-lite-latest", "gemini-flash-latest", "gemini-3.5-flash-lite", "gemini-3.5-flash"]) if m]
+    models = gemini_models()
     for model in models:
         url = f"{base}/models/{model}:generateContent"
         for attempt in range(3):
             try:
-                r = requests.post(url, headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=60)
+                r = requests.post(url, headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=120 if model.startswith("gemma") else 60)
             except (requests.ConnectionError, requests.Timeout) as e:
                 log(f"   gemini {model}: {type(e).__name__}"); time.sleep(5); continue
             if r.status_code in (404, 400, 403): log(f"   gemini {model}: HTTP {r.status_code} (not usable), trying next"); break
-            if r.status_code in (429, 500, 503): gemini_why(model, r); time.sleep(8 * (attempt + 1)); continue
+            if r.status_code in (429, 500, 503):
+                gemini_why(model, r)
+                if day_used_up(model, r): break
+                time.sleep(8 * (attempt + 1)); continue
             r.raise_for_status()
             try:
-                txt = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-                return json.loads(txt)
+                return answer_json(r)
             except Exception as e:
                 log(f"   gemini {model}: unreadable answer ({type(e).__name__}), trying next"); break
     log("   gemini: no model answered (rate limited / unavailable)"); return None
@@ -543,6 +578,7 @@ def main():
             with open(out, "a") as f: f.write(f"work={'true' if work else 'false'}\n")
         return
     if not total: log("nothing new")
+    todo = sorted(todo, key=is_old)                    # fresh news first, then the old ones; the order inside each group stays
     t0 = time.time(); gemini_down = False; failed = 0; last_err = ""; done = 0
     if todo and GEMINI_KEY and not DRY and _gemini_json('Reply with exactly this JSON: {"ok": true}') is None:
         gemini_down = True; log("Gemini is not answering right now: no post is started (no video is downloaded for nothing). Everything waits for the next run, nothing is lost.")
@@ -550,10 +586,15 @@ def main():
     for p in todo:
         if (time.time() - t0) / 60 > RUN_BUDGET_MIN:
             log(f"time budget of {RUN_BUDGET_MIN:g} min used: not starting more posts in this run, the rest waits for the next run"); break
+        global _OLD_POST
+        _OLD_POST = is_old(p)
         try:
             if process(p) is not False: done += 1
         except SystemExit: raise
-        except GeminiDown: gemini_down = True; log("Gemini is not answering right now: stopping this run. Every unfinished post waits for the next run (nothing is lost)."); break
+        except GeminiDown:
+            if _OLD_POST:                              # fresh news is all done; only the catching up of old posts pauses. That is no fault
+                log("today's free AI allowance for OLD posts is used up: they go on after the daily reset. Fresh news keeps its own model."); break
+            gemini_down = True; log("Gemini is not answering right now: stopping this run. Every unfinished post waits for the next run (nothing is lost)."); break
         except Exception as e:
             failed += 1; last_err = safe_err(e); log("   FAILED:", last_err)
             n = bump(p["id"])

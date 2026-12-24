@@ -61,3 +61,4 @@ Open **https://mimnews.com/wp-json/mim/v1/health**
 - Meta's data-access renewal for the app is due around **14 Feb 2027** (see the weekly `token-check` log, `data_access_expires_at`).
 - The cron-job.org GitHub token lasts one year.
 - Gemini's free tier has daily limits; the 6 h wait covers short outages only.
+- Free AI allowance (2026-12-25): every Google model has its own allowance per day ("lite" 500 answers, "flash" 20, Gemma more). The catch-up of about 1,000 old posts used it all up by the evening and fresh news waited for hours. Now: a model whose day is used up is skipped at once, `gemini-3.1-flash-lite` is kept for posts younger than 48 hours (`FRESH_HOURS`), Gemma 4 is the reserve, fresh posts always come first, and old posts that must wait for the daily reset (about 1 pm in Pakistan) are no alarm. Test: `python tests/test_models.py`; which models a key may use: Actions > gemini-test on the branch `check-free-models`.
