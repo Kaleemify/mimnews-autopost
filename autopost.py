@@ -240,6 +240,21 @@ def gemini_write(caption, transcript, lang):
             if NONLATIN.search(_text_of(item)): item["_urdu_script"] = True
     return item
 
+_WHY_SEEN = set()
+
+def gemini_why(model, r):
+    """Logs once per model why Gemini refused (which limit is used up, or overloaded). Never logs the key."""
+    try:
+        err = r.json().get("error", {})
+        quota = [f"{v.get('quotaId')}={v.get('quotaValue')}" for d in err.get("details", []) for v in d.get("violations", [])]
+        msg = " ".join(str(err.get("message", "")).split())[:200]
+    except Exception:
+        quota, msg = [], ""
+    key = (model, r.status_code, tuple(quota))
+    if key not in _WHY_SEEN:
+        _WHY_SEEN.add(key)
+        log(f"   gemini {model}: HTTP {r.status_code} {' '.join(quota)} {msg}")
+
 def _gemini_json(prompt):
     """One small JSON call, same model fallback list as the news writer."""
     if not GEMINI_KEY: return None
@@ -251,7 +266,7 @@ def _gemini_json(prompt):
             try: r = requests.post(f"{base}/models/{model}:generateContent", headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=60)
             except (requests.ConnectionError, requests.Timeout): time.sleep(5); continue
             if r.status_code in (404, 400, 403): break
-            if r.status_code in (429, 500, 503): time.sleep(8 * (attempt + 1)); continue
+            if r.status_code in (429, 500, 503): gemini_why(model, r); time.sleep(8 * (attempt + 1)); continue
             try: return json.loads(r.json()["candidates"][0]["content"]["parts"][0]["text"])
             except Exception: break
     return None
@@ -347,7 +362,7 @@ def _gemini_call(caption, transcript, lang, extra):
             except (requests.ConnectionError, requests.Timeout) as e:
                 log(f"   gemini {model}: {type(e).__name__}"); time.sleep(5); continue
             if r.status_code in (404, 400, 403): log(f"   gemini {model}: HTTP {r.status_code} (not usable), trying next"); break
-            if r.status_code in (429, 500, 503): time.sleep(8 * (attempt + 1)); continue
+            if r.status_code in (429, 500, 503): gemini_why(model, r); time.sleep(8 * (attempt + 1)); continue
             r.raise_for_status()
             try:
                 txt = r.json()["candidates"][0]["content"]["parts"][0]["text"]
