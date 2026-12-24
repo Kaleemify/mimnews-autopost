@@ -4,8 +4,15 @@ from datetime import datetime, timedelta, timezone
 seen, used_up, minute = [], set(), {}
 
 
+fb = {"calls": 0, "bad": 0, "error": {}}
+
+
 class Fake(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
+    def do_GET(self):                                    # Facebook
+        fb["calls"] += 1; code, o = 200, {"data": [], "ok": 1}
+        if fb["bad"] > 0: fb["bad"] -= 1; code, o = 500 if fb["error"].get("code") == 1 else 400, {"error": fb["error"]}
+        b = json.dumps(o).encode(); self.send_response(code); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def do_POST(self):
         m = self.path.split("/models/")[1].split(":")[0]; seen.append(m)
         self.rfile.read(int(self.headers["Content-Length"]))
@@ -19,7 +26,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
 
 
 srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake); threading.Thread(target=srv.serve_forever, daemon=True).start()
-os.environ.update(GEMINI_BASE=f"http://127.0.0.1:{srv.server_port}", GEMINI_API_KEY="test", MIM_KEY="t", FB_PAGE_ID="1", FB_PAGE_TOKEN="t", MIM_URL="http://127.0.0.1:9", GEMINI_MODEL="", DRY_RUN="")
+os.environ.update(GRAPH_BASE=f"http://127.0.0.1:{srv.server_port}", GEMINI_BASE=f"http://127.0.0.1:{srv.server_port}", GEMINI_API_KEY="test", MIM_KEY="t", FB_PAGE_ID="1", FB_PAGE_TOKEN="t", MIM_URL="http://127.0.0.1:9", GEMINI_MODEL="", DRY_RUN="")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import autopost as ap
 ap.time.sleep = lambda s: None
@@ -48,4 +55,12 @@ def run(posts):
 run([t(900), t(2), t(800), t(1)]); assert done == ["1_2", "1_1", "1_900", "1_800"] and said == [("ok", 0)], (done, said)
 used_up |= set(ap.MODELS_FAST + ap.MODELS_RESERVE); run([t(900), t(2)]); assert done == ["1_2"] and said == [("ok", 1)], (done, said)
 used_up |= set(ap.MODELS_FRESH_ONLY); run([t(900), t(2)]); assert done == [] and said[0][0] == "gemini_down", (done, said)               # nothing at all answers: this must raise the alarm
-print("all model tests passed")
+# Facebook stumbles twice: asked again; a dead token: told at once; stumbling for ever: a real failure
+fb.update(calls=0, bad=2, error={"code": 1, "message": "An unknown error occurred"}); assert ap.fb_get("x")["ok"] and fb["calls"] == 3, fb
+fb.update(calls=0, bad=9, error={"code": 190, "message": "Error validating access token"})
+try: ap.fb_get("x"); raise SystemExit("a dead token was not reported")
+except ap.requests.HTTPError: assert fb["calls"] == 1, fb
+fb.update(calls=0, bad=99, error={"code": 1, "message": "An unknown error occurred"})
+try: ap.fb_get("x"); raise SystemExit("an endless fault was hidden")
+except ap.requests.HTTPError: assert fb["calls"] == 5, fb
+print("all model and Facebook tests passed")

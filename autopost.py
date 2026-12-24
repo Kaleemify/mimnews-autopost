@@ -106,10 +106,27 @@ def bump(pid):
 POST_FIELDS = ("id,message,created_time,permalink_url,full_picture,status_type,"
                "attachments{media_type,type,target{id},media{image{src}},subattachments{media_type,target{id},media{image{src}}}}")
 
+FB_WAITS = (5, 15, 40, 90)     # seconds between tries when Facebook itself stumbles
+
+def fb_stumbled(r):
+    """Facebook's own passing trouble ("An unknown error occurred", busy), never a wrong token or a missing post."""
+    if r.status_code < 400: return False
+    try: e = r.json().get("error") or {}
+    except Exception: e = {}
+    if e.get("code") in (190, 100, 10, 200, 803): return False
+    return r.status_code in (500, 502, 503, 504) or bool(e.get("is_transient")) or e.get("code") in (1, 2, 4, 17, 32, 341, 613)
+
+def fb_ask(url, **kw):
+    """A whole run failed on 2026-12-24 because one of 50 calls got such an answer: now it is asked again."""
+    for i in range(len(FB_WAITS) + 1):
+        r = retry(lambda: requests.get(url, timeout=60, **kw))
+        if not fb_stumbled(r) or i == len(FB_WAITS): break
+        log(f"   (Facebook stumbled: HTTP {r.status_code}; retry {i + 1}/{len(FB_WAITS)} in {FB_WAITS[i]}s)"); time.sleep(FB_WAITS[i])
+    r.raise_for_status(); return r.json()
+
 def fb_get(path, **params):
     params["access_token"] = FB_TOKEN
-    r = retry(lambda: requests.get(f"{GRAPH}/{path}", params=params, timeout=60))
-    r.raise_for_status(); return r.json()
+    return fb_ask(f"{GRAPH}/{path}", params=params)
 
 def list_pages(since):
     """Yield pages of {id, created_time} from the newest post downwards, not older than `since`."""
@@ -119,7 +136,7 @@ def list_pages(since):
         yield data
         nxt = (j.get("paging") or {}).get("next")
         if not data or not nxt: return
-        r = retry(lambda: requests.get(nxt, timeout=60)); r.raise_for_status(); j = r.json()
+        j = fb_ask(nxt)
 
 def fetch_details(ids):
     """Full post data for these ids (25 per call). A post Facebook no longer returns is left out (and counted as a failed try)."""
